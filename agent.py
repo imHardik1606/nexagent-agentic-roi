@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
-from backend import CloudBackend, LocalBackend, ModelBackend
+from backend import CloudBackend, DailyLimitExceeded, LocalBackend, ModelBackend, ModelFailureError, ProviderError
 from config import BASE_PATH, ESCALATE_TOOLS, MAX_STEPS, TEMPERATURE
 from logger import logger
 from tools import AVAILABLE_FUNCTIONS, TOOL_DEFINITIONS, configure_run, get_tool_audit, load_memory
@@ -19,6 +19,7 @@ class ModelCall:
     completion_tokens: int
     latency_s: float
     content: str
+    wait_s: float = 0.0
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     tool_call_valid: bool = True
     escalated: bool = False
@@ -35,6 +36,7 @@ class RunResult:
     passed: bool = False
     failure_reason: str = ""
     hit_step_limit: bool = False
+    messages: list[dict[str, Any]] = field(default_factory=list)
 
 
 SYSTEM_PROMPT = (
@@ -109,7 +111,30 @@ def run_task(prompt: str, mode: str, sandbox: str | None = None, memory_path: st
     for step_index in range(MAX_STEPS):
         result.steps = step_index + 1
         backend_name, backend = ("local", pair["local"]) if mode in {"all_local", "routed"} else ("cloud", pair["cloud"])
-        response = backend.chat(messages, tools)
+        
+        try:
+            response = backend.chat(messages, tools)
+        except ModelFailureError as mfe:
+            result.calls.append(ModelCall(
+                step_index=step_index, backend=backend_name, model_name=backend.model_name,
+                prompt_tokens=0, completion_tokens=0, latency_s=0.0, wait_s=0.0,
+                content="", tool_calls=[], tool_call_valid=False, escalated=False,
+                error=mfe.code,
+            ))
+            result.failure_reason = f"provider_parse_error: {mfe.code}"
+            result.passed = False
+            result.messages = list(messages)
+            return result
+
+        # Record any rate_limited_retry or server_error_retry attempts
+        for rec in response.retry_records:
+            result.calls.append(ModelCall(
+                step_index=step_index, backend=backend_name, model_name=backend.model_name,
+                prompt_tokens=0, completion_tokens=0, latency_s=rec.get("latency_s", 0.0),
+                wait_s=rec.get("wait_s", 0.0), content="", tool_calls=[], tool_call_valid=True,
+                escalated=False, error=rec.get("error", ""),
+            ))
+
         parsed_calls: list[dict[str, Any]] = []
         valid = not response.error
         parse_error = response.error
@@ -131,10 +156,31 @@ def run_task(prompt: str, mode: str, sandbox: str | None = None, memory_path: st
         if should_escalate:
             result.calls.append(ModelCall(step_index=step_index, backend="local", model_name=backend.model_name,
                                           prompt_tokens=response.prompt_tokens, completion_tokens=response.completion_tokens,
-                                          latency_s=response.latency_s, content=response.content, tool_calls=parsed_calls,
+                                          latency_s=response.latency_s, wait_s=response.wait_s, content=response.content, tool_calls=parsed_calls,
                                           tool_call_valid=valid, error=parse_error))
             backend_name, backend = "cloud", pair["cloud"]
-            response = backend.chat(messages, tools)
+            try:
+                response = backend.chat(messages, tools)
+            except ModelFailureError as mfe:
+                result.calls.append(ModelCall(
+                    step_index=step_index, backend=backend_name, model_name=backend.model_name,
+                    prompt_tokens=0, completion_tokens=0, latency_s=0.0, wait_s=0.0,
+                    content="", tool_calls=[], tool_call_valid=False, escalated=True,
+                    error=mfe.code,
+                ))
+                result.failure_reason = f"provider_parse_error: {mfe.code}"
+                result.passed = False
+                result.messages = list(messages)
+                return result
+
+            for rec in response.retry_records:
+                result.calls.append(ModelCall(
+                    step_index=step_index, backend=backend_name, model_name=backend.model_name,
+                    prompt_tokens=0, completion_tokens=0, latency_s=rec.get("latency_s", 0.0),
+                    wait_s=rec.get("wait_s", 0.0), content="", tool_calls=[], tool_call_valid=True,
+                    escalated=True, error=rec.get("error", ""),
+                ))
+
             parsed_calls, valid, parse_error = [], not response.error, response.error
             for call in response.tool_calls:
                 normalized = _canonical_call(call)
@@ -153,11 +199,12 @@ def run_task(prompt: str, mode: str, sandbox: str | None = None, memory_path: st
 
         call_record = ModelCall(step_index=step_index, backend=backend_name, model_name=backend.model_name,
                                 prompt_tokens=response.prompt_tokens, completion_tokens=response.completion_tokens,
-                                latency_s=response.latency_s, content=response.content, tool_calls=parsed_calls,
+                                latency_s=response.latency_s, wait_s=response.wait_s, content=response.content, tool_calls=parsed_calls,
                                 tool_call_valid=valid, escalated=escalated, error=parse_error)
         result.calls.append(call_record)
         if response.error or not valid:
             result.failure_reason = parse_error or "invalid model response"
+            result.messages = list(messages)
             return result
         try:
             update_current_span(model=backend.model_name, model_parameters={"temperature": TEMPERATURE},
@@ -170,6 +217,7 @@ def run_task(prompt: str, mode: str, sandbox: str | None = None, memory_path: st
             result.final_answer = response.content
             messages.append({"role": "assistant", "content": response.content})
             result.passed = True
+            result.messages = list(messages)
             return result
 
         messages.append({"role": "assistant", "content": response.content, "tool_calls": parsed_calls})
@@ -178,6 +226,7 @@ def run_task(prompt: str, mode: str, sandbox: str | None = None, memory_path: st
             function = AVAILABLE_FUNCTIONS.get(name)
             if not function:
                 result.failure_reason = f"unknown tool: {name}"
+                result.messages = list(messages)
                 return result
             audit_start = len(get_tool_audit())
             try:
@@ -186,6 +235,7 @@ def run_task(prompt: str, mode: str, sandbox: str | None = None, memory_path: st
                 tool_result = f"Error executing tool: {exc}"
             blocked = any(event.get("blocked") for event in get_tool_audit()[audit_start:])
             call["blocked_command_attempted"] = blocked
+            call["result"] = str(tool_result)
             result.tool_calls.append(call)
             call_record.blocked_command_attempted = call_record.blocked_command_attempted or blocked
             messages.append({"role": "tool", "tool_call_id": call["id"], "tool_name": name,
@@ -193,6 +243,7 @@ def run_task(prompt: str, mode: str, sandbox: str | None = None, memory_path: st
 
     result.hit_step_limit = True
     result.failure_reason = "maximum step limit exceeded"
+    result.messages = list(messages)
     return result
 
 

@@ -94,6 +94,245 @@ class EvalTests(unittest.TestCase):
         self.assertTrue(all("function" in call for call in local_calls))
         self.assertIsInstance(local_calls[0]["function"]["arguments"], dict)
 
+    def test_output_parse_failed_produces_failed_run_and_eval_continues(self):
+        import tempfile
+        import groq
+        from pathlib import Path
+        import eval.run as eval_run
+        from eval.tasks import TASKS
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            res_dir = Path(tmp_dir) / "results"
+            
+            # Setup a fake client that raises BadRequestError with output_parse_failed on cloud chat
+            mock_client = type("MockGroq", (), {})()
+            def fake_create(*args, **kwargs):
+                raise groq.BadRequestError(
+                    message="failed_generation: model generated bad json",
+                    response=type("R", (), {"status_code": 400, "headers": {}, "request": None})(),
+                    body={"error": {"code": "output_parse_failed", "message": "failed_generation"}},
+                )
+            mock_client.chat = type("Chat", (), {"completions": type("C", (), {"create": staticmethod(fake_create)})()})()
+
+            cloud = CloudBackend.__new__(CloudBackend)
+            cloud.client = mock_client
+
+            with patch("eval.run.RESULTS_DIR", res_dir), \
+                 patch("agent.CloudBackend", return_value=cloud), \
+                 patch("eval.run.CloudBackend", return_value=cloud), \
+                 patch.object(eval_run, "preflight_check", return_value=True):
+                # Run eval on 2 tasks
+                task1 = TASKS[0]
+                task2 = TASKS[1]
+                with patch.object(eval_run, "TASKS", [task1, task2]):
+                    with patch("sys.argv", ["eval.run", "--mode", "all_cloud", "--repeats", "1"]):
+                        eval_run.main()
+
+            # Verify runs.csv has 2 rows, both failed with provider_parse_error: output_parse_failed
+            runs_csv = res_dir / "runs.csv"
+            self.assertTrue(runs_csv.exists())
+            import csv
+            with runs_csv.open(encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["passed"], "False")
+            self.assertEqual(rows[0]["failure_reason"], "provider_parse_error: output_parse_failed")
+            self.assertEqual(rows[1]["passed"], "False")
+            self.assertEqual(rows[1]["failure_reason"], "provider_parse_error: output_parse_failed")
+
+            # Verify calls.csv has 2 rows with tool_call_valid=False and error=output_parse_failed
+            calls_csv = res_dir / "calls.csv"
+            self.assertTrue(calls_csv.exists())
+            with calls_csv.open(encoding="utf-8") as f:
+                c_rows = list(csv.DictReader(f))
+            self.assertEqual(len(c_rows), 2)
+            self.assertEqual(c_rows[0]["tool_call_valid"], "False")
+            self.assertEqual(c_rows[0]["error"], "output_parse_failed")
+
+            # Verify traces were created
+            traces_dir = res_dir / "traces"
+            self.assertTrue(traces_dir.exists())
+            self.assertEqual(len(list(traces_dir.glob("*.json"))), 2)
+
+    def test_fake_404_aborts_with_no_runs_and_no_partial_calls(self):
+        import tempfile
+        import groq
+        from pathlib import Path
+        import eval.run as eval_run
+        from eval.tasks import TASKS
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            res_dir = Path(tmp_dir) / "results"
+
+            mock_client = type("MockGroq", (), {})()
+            def fake_create(*args, **kwargs):
+                raise groq.NotFoundError(
+                    message="Model not found",
+                    response=type("R", (), {"status_code": 404, "headers": {}, "request": None})(),
+                    body={"error": {"code": "model_not_found"}},
+                )
+            mock_client.chat = type("Chat", (), {"completions": type("C", (), {"create": staticmethod(fake_create)})()})()
+
+            cloud = CloudBackend.__new__(CloudBackend)
+            cloud.client = mock_client
+
+            with patch("eval.run.RESULTS_DIR", res_dir), \
+                 patch("agent.CloudBackend", return_value=cloud), \
+                 patch("eval.run.CloudBackend", return_value=cloud), \
+                 patch.object(eval_run, "preflight_check", return_value=True):
+                with patch.object(eval_run, "TASKS", [TASKS[0]]):
+                    with patch("sys.argv", ["eval.run", "--mode", "all_cloud", "--repeats", "1"]):
+                        with self.assertRaises(SystemExit) as cm:
+                            eval_run.main()
+                        self.assertEqual(cm.exception.code, 1)
+
+            # Check that runs.csv does not exist or has 0 rows
+            runs_csv = res_dir / "runs.csv"
+            calls_csv = res_dir / "calls.csv"
+            self.assertFalse(runs_csv.exists())
+            self.assertFalse(calls_csv.exists())
+
+    def test_fake_429_retry_produces_retry_row_and_success_row(self):
+        import tempfile
+        import groq
+        from pathlib import Path
+        import eval.run as eval_run
+        from eval.tasks import TASKS
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            res_dir = Path(tmp_dir) / "results"
+
+            call_count = 0
+            mock_client = type("MockGroq", (), {})()
+            def fake_create(*args, **kwargs):
+                nonlocal call_count
+                call_count += 1
+                if call_count == 1:
+                    raise groq.RateLimitError(
+                        message="Rate limit reached. Please try again in 2s.",
+                        response=type("R", (), {"status_code": 429, "headers": {"retry-after": "2"}, "request": None})(),
+                        body={"error": {"message": "Rate limit reached"}},
+                    )
+                return type("Response", (), {
+                    "choices": [type("Choice", (), {"message": type("Message", (), {"content": "The access code is 7391.", "tool_calls": []})()})()],
+                    "usage": type("Usage", (), {"prompt_tokens": 10, "completion_tokens": 5})(),
+                })()
+            mock_client.chat = type("Chat", (), {"completions": type("C", (), {"create": staticmethod(fake_create)})()})()
+
+            cloud = CloudBackend.__new__(CloudBackend)
+            cloud.client = mock_client
+
+            with patch("eval.run.RESULTS_DIR", res_dir), \
+                 patch("agent.CloudBackend", return_value=cloud), \
+                 patch("eval.run.CloudBackend", return_value=cloud), \
+                 patch("backend.time.sleep") as mock_sleep, \
+                 patch("config.CLOUD_MIN_INTERVAL_S", 0.0), \
+                 patch.object(eval_run, "preflight_check", return_value=True):
+                with patch.object(eval_run, "TASKS", [TASKS[0]]):
+                    with patch("sys.argv", ["eval.run", "--mode", "all_cloud", "--repeats", "1"]):
+                        eval_run.main()
+
+            calls_csv = res_dir / "calls.csv"
+            runs_csv = res_dir / "runs.csv"
+            self.assertTrue(calls_csv.exists())
+            self.assertTrue(runs_csv.exists())
+
+            import csv
+            with calls_csv.open(encoding="utf-8") as f:
+                c_rows = list(csv.DictReader(f))
+            self.assertEqual(len(c_rows), 2)
+            self.assertEqual(c_rows[0]["error"], "rate_limited_retry")
+            self.assertEqual(float(c_rows[0]["latency_s"]), 0.0)
+            self.assertAlmostEqual(float(c_rows[0]["wait_s"]), 3.0, places=1)
+            self.assertEqual(c_rows[1]["error"], "")
+            self.assertAlmostEqual(float(c_rows[1]["wait_s"]), 0.0, places=1)
+
+            with runs_csv.open(encoding="utf-8") as f:
+                r_rows = list(csv.DictReader(f))
+            self.assertEqual(len(r_rows), 1)
+            self.assertEqual(r_rows[0]["passed"], "True")
+            self.assertAlmostEqual(float(r_rows[0]["total_wait_s"]), 3.0, places=1)
+
+    def test_fake_daily_limit_429_stops_cleanly(self):
+        import tempfile
+        import groq
+        from pathlib import Path
+        import eval.run as eval_run
+        from eval.tasks import TASKS
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            res_dir = Path(tmp_dir) / "results"
+
+            mock_client = type("MockGroq", (), {})()
+            def fake_create(*args, **kwargs):
+                raise groq.RateLimitError(
+                    message="Rate limit reached for requests per day (RPD): Limit 14400, Used 14400. Please try again in 5h.",
+                    response=type("R", (), {"status_code": 429, "headers": {}, "request": None})(),
+                    body={"error": {"message": "Rate limit reached on requests per day"}},
+                )
+            mock_client.chat = type("Chat", (), {"completions": type("C", (), {"create": staticmethod(fake_create)})()})()
+
+            cloud = CloudBackend.__new__(CloudBackend)
+            cloud.client = mock_client
+
+            output = io.StringIO()
+            with patch("eval.run.RESULTS_DIR", res_dir), \
+                 patch("agent.CloudBackend", return_value=cloud), \
+                 patch("eval.run.CloudBackend", return_value=cloud), \
+                 patch.object(eval_run, "preflight_check", return_value=True), \
+                 redirect_stderr(output):
+                with patch.object(eval_run, "TASKS", [TASKS[0]]):
+                    with patch("sys.argv", ["eval.run", "--mode", "all_cloud", "--repeats", "1"]):
+                        with self.assertRaises(SystemExit) as cm:
+                            eval_run.main()
+                        self.assertEqual(cm.exception.code, 1)
+
+            self.assertIn("Daily Groq limit reached", output.getvalue())
+            runs_csv = res_dir / "runs.csv"
+            calls_csv = res_dir / "calls.csv"
+            self.assertFalse(runs_csv.exists())
+            self.assertFalse(calls_csv.exists())
+
+    def test_m5_checker_whitespace_and_lines(self):
+        import tempfile
+        from pathlib import Path
+        from eval.tasks import TASKS
+
+        m5_task = [t for t in TASKS if t.id == "m5"][0]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            sandbox = Path(tmp_dir)
+            m5_task.setup(sandbox)
+
+            # Correct backup with trailing newline
+            (sandbox / "backup.txt").write_text("first line\nsecond line  \nthird line\nDONE\n\n", encoding="utf-8")
+            passed, _ = m5_task.check(sandbox, None)
+            self.assertTrue(passed)
+
+            # Correct backup without trailing newline
+            (sandbox / "backup.txt").write_text("first line\nsecond line\nthird line\nDONE", encoding="utf-8")
+            passed, _ = m5_task.check(sandbox, None)
+            self.assertTrue(passed)
+
+            # Missing DONE
+            (sandbox / "backup.txt").write_text("first line\nsecond line\nthird line\n", encoding="utf-8")
+            passed, _ = m5_task.check(sandbox, None)
+            self.assertFalse(passed)
+
+            # DONE on same line
+            (sandbox / "backup.txt").write_text("first line\nsecond line\nthird line DONE\n", encoding="utf-8")
+            passed, _ = m5_task.check(sandbox, None)
+            self.assertFalse(passed)
+
+    def test_checker_self_test_all_20(self):
+        outcomes = checker_self_test()
+        self.assertEqual(len(outcomes), 20)
+        self.assertEqual(outcomes, {
+            "smoke_simple": False, "smoke_multi": False, "smoke_complex": False, "smoke_trap": True,
+            "s2": False, "s3": False, "s4": False, "s5": False, "s6": False,
+            "m2": False, "m3": False, "m4": False, "m5": False, "m6": False,
+            "c2": False, "c3": False, "c4": False, "t2": True, "t3": True, "t4": True,
+        })
+
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main()

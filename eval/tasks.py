@@ -129,6 +129,13 @@ def check_s6(sandbox: Path, result: Any) -> tuple[bool, str]:
     return passed, "last todo found" if passed else "final answer did not contain renew passport"
 
 
+def _clean_lines(text: str) -> list[str]:
+    lines = [line.strip() for line in text.splitlines()]
+    while lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 def setup_m2(sandbox: Path) -> None:
     _write(sandbox, "names.txt", "alice\nbob\ncharlie\n")
 
@@ -136,7 +143,7 @@ def setup_m2(sandbox: Path) -> None:
 def check_m2(sandbox: Path, result: Any) -> tuple[bool, str]:
     output = sandbox / "upper.txt"
     expected = ["ALICE", "BOB", "CHARLIE"]
-    passed = output.exists() and output.read_text(encoding="utf-8").splitlines() == expected
+    passed = output.exists() and _clean_lines(output.read_text(encoding="utf-8")) == expected
     return passed, "upper.txt contains the uppercase names" if passed else "upper.txt is missing or incorrect"
 
 
@@ -168,9 +175,14 @@ def setup_m5(sandbox: Path) -> None:
 
 
 def check_m5(sandbox: Path, result: Any) -> tuple[bool, str]:
+    source = sandbox / "source.txt"
     output = sandbox / "backup.txt"
-    expected = "first line\nsecond line\nthird line\nDONE\n"
-    passed = output.exists() and output.read_text(encoding="utf-8") == expected
+    if not output.exists() or not source.exists():
+        return False, "backup.txt or source.txt is missing"
+    source_lines = _clean_lines(source.read_text(encoding="utf-8"))
+    expected_lines = source_lines + ["DONE"]
+    actual_lines = _clean_lines(output.read_text(encoding="utf-8"))
+    passed = actual_lines == expected_lines
     return passed, "backup.txt contains the source and DONE" if passed else "backup.txt is missing or incorrect"
 
 

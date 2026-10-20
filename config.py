@@ -24,6 +24,7 @@ ESCALATE_TOOLS = {
 TEMPERATURE = float(os.getenv("TEMPERATURE", "0.0"))
 MAX_STEPS = int(os.getenv("MAX_STEPS", "8"))
 SHELL_TIMEOUT_S = float(os.getenv("SHELL_TIMEOUT_S", "15"))
+CLOUD_MIN_INTERVAL_S = float(os.getenv("CLOUD_MIN_INTERVAL_S", "5.0"))
 CLOUD_PRICE_PER_M_INPUT = float(os.getenv("CLOUD_PRICE_PER_M_INPUT", "0.0"))  # TODO: fill from Groq pricing.
 CLOUD_PRICE_PER_M_OUTPUT = float(os.getenv("CLOUD_PRICE_PER_M_OUTPUT", "0.0"))  # TODO: fill from Groq pricing.
 
