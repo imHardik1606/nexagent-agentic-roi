@@ -333,6 +333,146 @@ class EvalTests(unittest.TestCase):
             "c2": False, "c3": False, "c4": False, "t2": True, "t3": True, "t4": True,
         })
 
+    def test_local_parse_error_all_local_produces_failed_run(self):
+        import tempfile
+        import ollama
+        from pathlib import Path
+        import eval.run as eval_run
+        from eval.tasks import TASKS
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            res_dir = Path(tmp_dir) / "results"
+
+            mock_client = type("MockOllama", (), {})()
+            def fake_chat(*args, **kwargs):
+                raise ollama.ResponseError("error parsing tool call: invalid character")
+            mock_client.chat = fake_chat
+
+            local = LocalBackend.__new__(LocalBackend)
+            local.client = mock_client
+
+            with patch("eval.run.RESULTS_DIR", res_dir), \
+                 patch("agent.LocalBackend", return_value=local), \
+                 patch.object(eval_run, "preflight_check", return_value=True):
+                with patch.object(eval_run, "TASKS", [TASKS[0]]):
+                    with patch("sys.argv", ["eval.run", "--mode", "all_local", "--repeats", "1"]):
+                        eval_run.main()
+
+            runs_csv = res_dir / "runs.csv"
+            calls_csv = res_dir / "calls.csv"
+            self.assertTrue(runs_csv.exists())
+            self.assertTrue(calls_csv.exists())
+
+            import csv
+            with runs_csv.open(encoding="utf-8") as f:
+                r_rows = list(csv.DictReader(f))
+            self.assertEqual(len(r_rows), 1)
+            self.assertEqual(r_rows[0]["passed"], "False")
+            self.assertEqual(r_rows[0]["failure_reason"], "provider_parse_error: local_parse_error")
+
+            with calls_csv.open(encoding="utf-8") as f:
+                c_rows = list(csv.DictReader(f))
+            self.assertEqual(len(c_rows), 1)
+            self.assertEqual(c_rows[0]["tool_call_valid"], "False")
+            self.assertEqual(c_rows[0]["error"], "local_parse_error")
+
+    def test_local_parse_error_routed_escalates_to_cloud(self):
+        import tempfile
+        import ollama
+        from pathlib import Path
+        import eval.run as eval_run
+        from eval.tasks import TASKS
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            res_dir = Path(tmp_dir) / "results"
+
+            mock_local_client = type("MockOllama", (), {})()
+            def fake_chat(*args, **kwargs):
+                raise ollama.ResponseError("error parsing tool call: syntax error in json")
+            mock_local_client.chat = fake_chat
+
+            local = LocalBackend.__new__(LocalBackend)
+            local.client = mock_local_client
+
+            mock_cloud_client = type("MockGroq", (), {})()
+            def fake_create(*args, **kwargs):
+                return type("Response", (), {
+                    "choices": [type("Choice", (), {"message": type("Message", (), {"content": "The access code is 7391.", "tool_calls": []})()})()],
+                    "usage": type("Usage", (), {"prompt_tokens": 10, "completion_tokens": 5})(),
+                })()
+            mock_cloud_client.chat = type("Chat", (), {"completions": type("C", (), {"create": staticmethod(fake_create)})()})()
+
+            cloud = CloudBackend.__new__(CloudBackend)
+            cloud.client = mock_cloud_client
+
+            with patch("eval.run.RESULTS_DIR", res_dir), \
+                 patch("agent.LocalBackend", return_value=local), \
+                 patch("agent.CloudBackend", return_value=cloud), \
+                 patch("config.CLOUD_MIN_INTERVAL_S", 0.0), \
+                 patch.object(eval_run, "preflight_check", return_value=True):
+                with patch.object(eval_run, "TASKS", [TASKS[0]]):
+                    with patch("sys.argv", ["eval.run", "--mode", "routed", "--repeats", "1"]):
+                        eval_run.main()
+
+            runs_csv = res_dir / "runs.csv"
+            calls_csv = res_dir / "calls.csv"
+            self.assertTrue(runs_csv.exists())
+            self.assertTrue(calls_csv.exists())
+
+            import csv
+            with runs_csv.open(encoding="utf-8") as f:
+                r_rows = list(csv.DictReader(f))
+            self.assertEqual(len(r_rows), 1)
+            self.assertEqual(r_rows[0]["passed"], "True")
+            self.assertEqual(int(r_rows[0]["escalations"]), 1)
+
+            with calls_csv.open(encoding="utf-8") as f:
+                c_rows = list(csv.DictReader(f))
+            self.assertEqual(len(c_rows), 2)
+            # Local call row: failed with local_parse_error
+            self.assertEqual(c_rows[0]["backend"], "local")
+            self.assertEqual(c_rows[0]["tool_call_valid"], "False")
+            self.assertEqual(c_rows[0]["error"], "local_parse_error")
+            self.assertEqual(c_rows[0]["escalated"], "False")
+
+            # Cloud call row: succeeded with escalated=True
+            self.assertEqual(c_rows[1]["backend"], "cloud")
+            self.assertEqual(c_rows[1]["escalated"], "True")
+            self.assertEqual(c_rows[1]["tool_call_valid"], "True")
+
+    def test_local_connection_refused_aborts_eval(self):
+        import tempfile
+        import ollama
+        from pathlib import Path
+        import eval.run as eval_run
+        from eval.tasks import TASKS
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            res_dir = Path(tmp_dir) / "results"
+
+            mock_local_client = type("MockOllama", (), {})()
+            def fake_chat(*args, **kwargs):
+                raise ollama.RequestError("Connection refused")
+            mock_local_client.chat = fake_chat
+
+            local = LocalBackend.__new__(LocalBackend)
+            local.client = mock_local_client
+
+            with patch("eval.run.RESULTS_DIR", res_dir), \
+                 patch("agent.LocalBackend", return_value=local), \
+                 patch.object(eval_run, "preflight_check", return_value=True):
+                with patch.object(eval_run, "TASKS", [TASKS[0]]):
+                    with patch("sys.argv", ["eval.run", "--mode", "all_local", "--repeats", "1"]):
+                        with self.assertRaises(SystemExit) as cm:
+                            eval_run.main()
+                        self.assertEqual(cm.exception.code, 1)
+
+            runs_csv = res_dir / "runs.csv"
+            calls_csv = res_dir / "calls.csv"
+            self.assertFalse(runs_csv.exists())
+            self.assertFalse(calls_csv.exists())
+
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main()
+

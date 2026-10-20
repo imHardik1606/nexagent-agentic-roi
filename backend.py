@@ -313,4 +313,7 @@ class LocalBackend:
                                    completion_tokens=_value(response, "eval_count", 0) or 0,
                                    latency_s=time.perf_counter() - started)
         except Exception as exc:
+            msg = str(exc).lower()
+            if "error parsing tool call" in msg:
+                raise ModelFailureError(code="local_parse_error", message=str(exc)) from exc
             raise ProviderError(f"Ollama provider request failed for {self.model_name}: {exc}") from exc

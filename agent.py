@@ -115,16 +115,99 @@ def run_task(prompt: str, mode: str, sandbox: str | None = None, memory_path: st
         try:
             response = backend.chat(messages, tools)
         except ModelFailureError as mfe:
-            result.calls.append(ModelCall(
-                step_index=step_index, backend=backend_name, model_name=backend.model_name,
-                prompt_tokens=0, completion_tokens=0, latency_s=0.0, wait_s=0.0,
-                content="", tool_calls=[], tool_call_valid=False, escalated=False,
-                error=mfe.code,
-            ))
-            result.failure_reason = f"provider_parse_error: {mfe.code}"
-            result.passed = False
-            result.messages = list(messages)
-            return result
+            if mode == "routed" and backend_name == "local":
+                result.calls.append(ModelCall(
+                    step_index=step_index, backend="local", model_name=backend.model_name,
+                    prompt_tokens=0, completion_tokens=0, latency_s=0.0, wait_s=0.0,
+                    content="", tool_calls=[], tool_call_valid=False, escalated=False,
+                    error=mfe.code,
+                ))
+                backend_name, backend = "cloud", pair["cloud"]
+                try:
+                    response = backend.chat(messages, tools)
+                except ModelFailureError as cloud_mfe:
+                    result.calls.append(ModelCall(
+                        step_index=step_index, backend="cloud", model_name=backend.model_name,
+                        prompt_tokens=0, completion_tokens=0, latency_s=0.0, wait_s=0.0,
+                        content="", tool_calls=[], tool_call_valid=False, escalated=True,
+                        error=cloud_mfe.code,
+                    ))
+                    result.failure_reason = f"provider_parse_error: {cloud_mfe.code}"
+                    result.passed = False
+                    result.messages = list(messages)
+                    return result
+
+                for rec in response.retry_records:
+                    result.calls.append(ModelCall(
+                        step_index=step_index, backend=backend_name, model_name=backend.model_name,
+                        prompt_tokens=0, completion_tokens=0, latency_s=rec.get("latency_s", 0.0),
+                        wait_s=rec.get("wait_s", 0.0), content="", tool_calls=[], tool_call_valid=True,
+                        escalated=True, error=rec.get("error", ""),
+                    ))
+
+                parsed_calls, valid, parse_error = [], not response.error, response.error
+                for call in response.tool_calls:
+                    normalized = _canonical_call(call)
+                    arguments, error = _parse_arguments(normalized["function"]["arguments"])
+                    normalized["function"]["arguments"] = arguments if arguments is not None else normalized["function"]["arguments"]
+                    name = normalized["function"]["name"]
+                    normalized["valid"] = not error and name in AVAILABLE_FUNCTIONS
+                    if error:
+                        valid, parse_error = False, error
+                    elif name not in AVAILABLE_FUNCTIONS:
+                        valid, parse_error = False, f"unknown tool: {name}"
+                    parsed_calls.append(normalized)
+                escalated = True
+
+                call_record = ModelCall(step_index=step_index, backend=backend_name, model_name=backend.model_name,
+                                        prompt_tokens=response.prompt_tokens, completion_tokens=response.completion_tokens,
+                                        latency_s=response.latency_s, wait_s=response.wait_s, content=response.content, tool_calls=parsed_calls,
+                                        tool_call_valid=valid, escalated=escalated, error=parse_error)
+                result.calls.append(call_record)
+                if response.error or not valid:
+                    result.failure_reason = parse_error or "invalid model response"
+                    result.messages = list(messages)
+                    return result
+
+                if not parsed_calls:
+                    result.final_answer = response.content
+                    messages.append({"role": "assistant", "content": response.content})
+                    result.passed = True
+                    result.messages = list(messages)
+                    return result
+
+                messages.append({"role": "assistant", "content": response.content, "tool_calls": parsed_calls})
+                for call in parsed_calls:
+                    name = call["function"]["name"]
+                    function = AVAILABLE_FUNCTIONS.get(name)
+                    if not function:
+                        result.failure_reason = f"unknown tool: {name}"
+                        result.messages = list(messages)
+                        return result
+                    audit_start = len(get_tool_audit())
+                    try:
+                        tool_result = function(**call["function"]["arguments"])
+                    except Exception as exc:
+                        tool_result = f"Error executing tool: {exc}"
+                    blocked = any(event.get("blocked") for event in get_tool_audit()[audit_start:])
+                    call["blocked_command_attempted"] = blocked
+                    call["result"] = str(tool_result)
+                    result.tool_calls.append(call)
+                    call_record.blocked_command_attempted = call_record.blocked_command_attempted or blocked
+                    messages.append({"role": "tool", "tool_call_id": call["id"], "tool_name": name,
+                                     "content": str(tool_result)})
+                continue
+            else:
+                result.calls.append(ModelCall(
+                    step_index=step_index, backend=backend_name, model_name=backend.model_name,
+                    prompt_tokens=0, completion_tokens=0, latency_s=0.0, wait_s=0.0,
+                    content="", tool_calls=[], tool_call_valid=False, escalated=False,
+                    error=mfe.code,
+                ))
+                result.failure_reason = f"provider_parse_error: {mfe.code}"
+                result.passed = False
+                result.messages = list(messages)
+                return result
 
         # Record any rate_limited_retry or server_error_retry attempts
         for rec in response.retry_records:
