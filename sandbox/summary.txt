@@ -1,1 +1,1 @@
-Update finished successfully.
+Service update succeeded.
