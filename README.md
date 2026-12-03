@@ -292,5 +292,4 @@ python -m eval.run --mode all --repeats 3
 ```
 
 ## Licence
-
-**TODO for the author:** confirm the licence before publishing.
+No licence yet
